@@ -1,12 +1,18 @@
 use serde::{Deserialize, Serialize};
-use std::io::{self, Write};
+use std::fs;
+use std::path::{Path, PathBuf};
 
-const CONFIG_PATH: &str = "config.toml";
+pub const CONFIG_FILE_NAME: &str = "config.toml";
+
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36";
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
     pub credentials: Credentials,
+    #[serde(default)]
     pub network: Network,
+    #[serde(default)]
+    pub runtime: Runtime,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -17,72 +23,149 @@ pub struct Credentials {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Network {
+    #[serde(default = "default_wlanacip")]
     pub wlanacip: String,
+    #[serde(default = "default_wlanacname")]
     pub wlanacname: String,
+    #[serde(default = "default_mac")]
     pub mac: String,
+    #[serde(default = "default_vlan")]
     pub vlan: String,
+    #[serde(default = "default_base_url")]
     pub base_url: String,
+    /// 可选：手动指定本机物理网卡 IPv4（留空则自动探测并跳过隧道网段）
+    #[serde(default)]
+    pub interface_ip: String,
+    /// 自动探测本机 IP 时跳过的网段（避免选中 VNT / Clash TUN / 回环地址）
+    #[serde(default = "default_ignore_cidrs")]
+    pub ignore_cidrs: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Runtime {
+    #[serde(default = "default_heartbeat_interval")]
+    pub heartbeat_interval_secs: u64,
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_backoff_max")]
+    pub backoff_max_secs: u64,
+    #[serde(default = "default_user_agent")]
+    pub user_agent: String,
+}
+
+fn default_wlanacip() -> String {
+    "10.240.192.33".into()
+}
+fn default_wlanacname() -> String {
+    "gxmzu".into()
+}
+fn default_mac() -> String {
+    "00:00:00:00:00:00".into()
+}
+fn default_vlan() -> String {
+    "0".into()
+}
+fn default_base_url() -> String {
+    "https://aaa.gxmzu.edu.cn".into()
+}
+fn default_ignore_cidrs() -> Vec<String> {
+    vec![
+        "10.26.0.0/24".into(),
+        "198.18.0.0/15".into(),
+        "127.0.0.0/8".into(),
+        "169.254.0.0/16".into(),
+    ]
+}
+fn default_heartbeat_interval() -> u64 {
+    5
+}
+fn default_timeout() -> u64 {
+    10
+}
+fn default_backoff_max() -> u64 {
+    60
+}
+fn default_user_agent() -> String {
+    DEFAULT_USER_AGENT.into()
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Self {
+            wlanacip: default_wlanacip(),
+            wlanacname: default_wlanacname(),
+            mac: default_mac(),
+            vlan: default_vlan(),
+            base_url: default_base_url(),
+            interface_ip: String::new(),
+            ignore_cidrs: default_ignore_cidrs(),
+        }
+    }
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Self {
+            heartbeat_interval_secs: default_heartbeat_interval(),
+            timeout_secs: default_timeout(),
+            backoff_max_secs: default_backoff_max(),
+            user_agent: default_user_agent(),
+        }
+    }
+}
+
+pub enum LoadError {
+    Missing,
+    EmptyCredentials,
+    Invalid(String),
 }
 
 impl Config {
-    pub fn load() -> Result<Self, Box<dyn std::error::Error>> {
-        if std::fs::metadata(CONFIG_PATH).is_ok() {
-            let content = std::fs::read_to_string(CONFIG_PATH)?;
-            let config: Config = toml::from_str(&content)?;
-            println!("✅ 已读取配置文件：{}", CONFIG_PATH);
-            return Ok(config);
+    pub fn config_path(exe_dir: &Path) -> PathBuf {
+        exe_dir.join(CONFIG_FILE_NAME)
+    }
+
+    pub fn load(exe_dir: &Path) -> Result<Self, LoadError> {
+        let path = Self::config_path(exe_dir);
+        if !path.exists() {
+            return Err(LoadError::Missing);
         }
-
-        println!("📝 未找到配置文件，开始设置...\n");
-        let config = Self::prompt()?;
-        let toml_str = toml::to_string_pretty(&config)?;
-        std::fs::write(CONFIG_PATH, &toml_str)?;
-        println!("✅ 配置已保存到：{}（请勿分享此文件，内含密码）", CONFIG_PATH);
-        Ok(config)
+        let content = fs::read_to_string(&path).map_err(|e| LoadError::Invalid(e.to_string()))?;
+        let cfg: Config = toml::from_str(&content).map_err(|e| LoadError::Invalid(e.to_string()))?;
+        if cfg.credentials.user_id.trim().is_empty() || cfg.credentials.password.is_empty() {
+            return Err(LoadError::EmptyCredentials);
+        }
+        Ok(cfg)
     }
 
-    fn prompt() -> Result<Self, Box<dyn std::error::Error>> {
-        println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-        println!("  校园网认证配置向导");
-        println!("  如果某一步不清楚，直接回车使用默认值");
-        println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n");
+    pub fn write_template(exe_dir: &Path) -> Result<PathBuf, String> {
+        let path = Self::config_path(exe_dir);
+        let template = r#"# Pulse 配置文件（请勿分享，内含校园网账号密码）
 
-        let user_id = prompt_input("请输入学号：");
-        let password = prompt_password("请输入密码：");
-        let wlanacip = prompt_input("AC  IP 地址（网关地址）[10.240.192.33]：");
-        let wlanacip = if wlanacip.is_empty() { "10.240.192.33".into() } else { wlanacip };
-        let wlanacname = prompt_input("AC 名称 [gxmzu]：");
-        let wlanacname = if wlanacname.is_empty() { "gxmzu".into() } else { wlanacname };
-        let mac = prompt_input("MAC 地址（可填 00:00:00:00:00:00）[00:00:00:00:00:00]：");
-        let mac = if mac.is_empty() { "00:00:00:00:00:00".into() } else { mac };
-        let base_url = prompt_input("认证服务器地址 [https://aaa.gxmzu.edu.cn]：");
-        let base_url = if base_url.is_empty() { "https://aaa.gxmzu.edu.cn".into() } else { base_url };
+[credentials]
+user_id = ""
+password = ""
 
-        println!("\n✅ 信息已收集完毕，正在保存...\n");
+[network]
+wlanacip = "10.240.192.33"
+wlanacname = "gxmzu"
+mac = "00:00:00:00:00:00"
+vlan = "0"
+base_url = "https://aaa.gxmzu.edu.cn"
+# 可选：手动指定物理网卡 IPv4（例如 "10.1.163.12"），留空则自动探测
+interface_ip = ""
+# 自动探测时跳过的虚拟网段（避免选中 VNT / Clash TUN / 回环）
+ignore_cidrs = ["10.26.0.0/24", "198.18.0.0/15", "127.0.0.0/8", "169.254.0.0/16"]
 
-        Ok(Config {
-            credentials: Credentials { user_id, password },
-            network: Network {
-                wlanacip,
-                wlanacname,
-                mac,
-                vlan: "0".into(),
-                base_url,
-            },
-        })
+[runtime]
+# 心跳间隔（秒）
+heartbeat_interval_secs = 5
+# HTTP 请求超时（秒）
+timeout_secs = 10
+# 断线重连最大退避间隔（秒）
+backoff_max_secs = 60
+"#;
+        fs::write(&path, template).map_err(|e| e.to_string())?;
+        Ok(path)
     }
-}
-
-fn prompt_input(prompt: &str) -> String {
-    print!("{}", prompt);
-    io::stdout().flush().unwrap();
-    let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
-    input.trim().to_string()
-}
-
-fn prompt_password(prompt: &str) -> String {
-    print!("{}", prompt);
-    io::stdout().flush().unwrap();
-    rpassword::read_password().unwrap_or_default()
 }

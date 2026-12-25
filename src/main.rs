@@ -1,25 +1,55 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod config;
-mod auth;
-mod heartbeat;
+mod logger;
+mod net;
+mod portal;
+mod tray;
+mod worker;
+
+use std::path::PathBuf;
+
+fn exe_paths() -> (PathBuf, PathBuf) {
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pulse.exe"));
+    let exe_dir = exe_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    (exe_path, exe_dir)
+}
 
 fn main() {
-    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-    println!("  Pulse - 校园网自动认证工具");
-    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n");
+    let (exe_path, exe_dir) = exe_paths();
+    logger::init(&exe_dir);
 
-    let config = config::Config::load().expect("❌ 加载配置失败");
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--check") {
+        let cfg = config::Config::load(&exe_dir);
+        let net_cfg = match &cfg {
+            Ok(c) => c.network.clone(),
+            Err(_) => config::Network::default(),
+        };
+        let ip_res = net::detect_ip(&net_cfg);
+        let msg = format!(
+            "check: config={} | ip={:?}",
+            match &cfg {
+                Ok(_) => "ok",
+                Err(config::LoadError::Missing) => "missing",
+                Err(config::LoadError::EmptyCredentials) => "empty_credentials",
+                Err(config::LoadError::Invalid(_)) => "invalid",
+            },
+            ip_res
+        );
+        logger::info(&msg);
+        println!("{}", msg);
+        return;
+    }
 
-    let wlanuserip = local_ip_address::local_ip()
-        .expect("❌ 无法获取本机 IP 地址，请检查网络连接")
-        .to_string();
-    println!("🌐 本机 IP 地址：{}\n", wlanuserip);
+    if !tray::ensure_single_instance() {
+        return;
+    }
 
-    let client = reqwest::blocking::Client::builder()
-        .cookie_store(true)
-        .build()
-        .expect("❌ 创建网络客户端失败");
-
-    auth::login(&client, &config, &wlanuserip).expect("❌ 认证失败，请检查账号密码");
-
-    heartbeat::start(client, config, wlanuserip);
+    logger::info(format!("Pulse 启动 | exe={}", exe_path.display()));
+    let ctrl = worker::Controller::new();
+    tray::run(exe_dir, exe_path, ctrl);
 }

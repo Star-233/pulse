@@ -1,5 +1,7 @@
 /target
 config.toml
+pulse.log
+pulse.log.old
 .env
 .idea/
 .vscode/
