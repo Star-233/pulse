@@ -60,6 +60,7 @@ mod imp {
     const ID_OPEN_LOG: usize = 1003;
     const ID_AUTOSTART: usize = 1004;
     const ID_EXIT: usize = 1005;
+    const ID_EXIT_ALL: usize = 1006;
 
     const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN_VALUE_NAME: &str = "Pulse";
@@ -396,6 +397,14 @@ mod imp {
             );
             AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
             AppendMenuW(hmenu, MF_STRING, ID_EXIT, wide(exit_label).as_ptr());
+            if mode == TrayMode::Monitor {
+                AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    ID_EXIT_ALL,
+                    wide("彻底退出（停止后台守护）").as_ptr(),
+                );
+            }
 
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
@@ -481,6 +490,28 @@ mod imp {
                     }
                 }
             },
+            ID_EXIT_ALL => {
+                let text = wide(
+                    "确定要彻底退出 Pulse（包括后台守护进程）吗？\n\n退出后校园网心跳保活将停止；若配置了定时守护任务（如 PulseWatchdog），约 1 分钟内会自动重新拉起后台守护。",
+                );
+                let title = wide("确认彻底退出 Pulse");
+                let res = unsafe {
+                    MessageBoxW(
+                        hwnd,
+                        text.as_ptr(),
+                        title.as_ptr(),
+                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                    )
+                };
+                if res == IDYES {
+                    logger::info("用户通过托盘菜单确认彻底退出");
+                    if let Err(e) = ipc::send_daemon_shutdown(&exe_dir) {
+                        logger::warn(format!("通知后台守护退出失败：{}", e));
+                    }
+                    ctrl.send(Command::Quit);
+                    unsafe { DestroyWindow(hwnd) };
+                }
+            }
             _ => {}
         }
     }

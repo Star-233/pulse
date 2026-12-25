@@ -110,6 +110,11 @@ fn handle_client(mut stream: TcpStream, ctrl: &Controller) {
             ctrl.send(Command::Reconnect);
             let _ = stream.write_all(b"OK\n");
         }
+        "SHUTDOWN" => {
+            logger::info("收到托盘发来的彻底退出指令");
+            ctrl.send(Command::Quit);
+            let _ = stream.write_all(b"OK\n");
+        }
         _ => {
             let _ = stream.write_all(b"ERR\n");
         }
@@ -155,6 +160,20 @@ pub fn send_daemon_reconnect(exe_dir: &Path) -> Result<(), String> {
     } else {
         Err(format!("后台响应异常：{}", resp.trim()))
     }
+}
+
+pub fn send_daemon_shutdown(exe_dir: &Path) -> Result<(), String> {
+    let port = read_daemon_port(exe_dir).ok_or_else(|| "未找到后台守护进程端口信息".to_string())?;
+    let resp = request_daemon(port, "SHUTDOWN\n")?;
+    if resp.trim() == "OK" {
+        Ok(())
+    } else {
+        Err(format!("后台响应异常：{}", resp.trim()))
+    }
+}
+
+pub fn remove_daemon_info(exe_dir: &Path) {
+    let _ = fs::remove_file(daemon_info_path(exe_dir));
 }
 
 #[cfg(test)]

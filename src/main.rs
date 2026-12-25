@@ -71,7 +71,8 @@ fn main() {
         if let Err(e) = ipc::start_daemon_server(&exe_dir, std::sync::Arc::clone(&ctrl)) {
             logger::warn(e);
         }
-        worker::run(exe_dir, ctrl, true, || {});
+        worker::run(exe_dir.clone(), ctrl, true, || {});
+        ipc::remove_daemon_info(&exe_dir);
         return;
     }
 
