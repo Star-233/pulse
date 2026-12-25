@@ -27,10 +27,11 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        HICON, HMENU, ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-        MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-        SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
-        TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
+        HICON, HMENU, ICONINFO, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MF_CHECKED,
+        MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW, PostMessageW,
+        PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_LEFTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD,
+        TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
         WNDCLASSW,
     };
 
@@ -311,10 +312,10 @@ mod imp {
         }
     }
 
-    fn show_context_menu(hwnd: HWND, snap: &crate::worker::UiSnapshot) {
+    fn show_context_menu(hwnd: HWND, snap: &crate::worker::UiSnapshot) -> usize {
         let hmenu: HMENU = unsafe { CreatePopupMenu() };
         if hmenu.is_null() {
-            return;
+            return 0;
         }
 
         let line1 = if snap.ip.is_empty() {
@@ -335,7 +336,7 @@ mod imp {
                 MF_UNCHECKED
             };
 
-        unsafe {
+        let cmd = unsafe {
             AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, wide(&line1).as_ptr());
             AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, wide(&line2).as_ptr());
             AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
@@ -365,17 +366,81 @@ mod imp {
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             SetForegroundWindow(hwnd);
-            TrackPopupMenu(
+            // 仅左键可选中菜单项、与指针留出间距并使用 TPM_RETURNCMD 同步返回，避免误触退出
+            let chosen = TrackPopupMenu(
                 hmenu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_LEFTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
                 pt.x,
-                pt.y,
+                pt.y - 6,
                 0,
                 hwnd,
                 ptr::null(),
-            );
+            ) as usize;
             PostMessageW(hwnd, 0, 0, 0);
             DestroyMenu(hmenu);
+            chosen
+        };
+        cmd
+    }
+
+    fn handle_menu_command(hwnd: HWND, cmd_id: usize) {
+        let data = CTX.get().map(|lock| {
+            let ctx = lock.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                Arc::clone(&ctx.ctrl),
+                ctx.exe_dir.clone(),
+                ctx.exe_path.clone(),
+            )
+        });
+        let Some((ctrl, exe_dir, exe_path)) = data else {
+            return;
+        };
+        match cmd_id {
+            ID_RECONNECT => {
+                ctrl.send(Command::Reconnect);
+            }
+            ID_OPEN_CONFIG => {
+                let cfg_path = Config::config_path(&exe_dir);
+                if !cfg_path.exists() {
+                    let _ = Config::write_template(&exe_dir);
+                }
+                open_in_notepad(&cfg_path);
+            }
+            ID_OPEN_LOG => {
+                let log_path = logger::path();
+                if !log_path.exists() {
+                    logger::info("日志文件已创建");
+                }
+                open_in_notepad(&log_path);
+            }
+            ID_AUTOSTART => {
+                let target = !is_autostart_enabled();
+                match set_autostart(target, &exe_path) {
+                    Ok(()) => logger::info(format!(
+                        "开机自启已{}",
+                        if target { "开启" } else { "关闭" }
+                    )),
+                    Err(e) => logger::error(e),
+                }
+            }
+            ID_EXIT => {
+                let text = wide("确定要退出 Pulse 吗？\n\n退出后校园网心跳保活将停止（如配置了守护任务，可能会自动重新拉起）。");
+                let title = wide("确认退出 Pulse");
+                let res = unsafe {
+                    MessageBoxW(
+                        hwnd,
+                        text.as_ptr(),
+                        title.as_ptr(),
+                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                    )
+                };
+                if res == IDYES {
+                    logger::info("用户通过托盘菜单确认退出");
+                    ctrl.send(Command::Quit);
+                    unsafe { DestroyWindow(hwnd) };
+                }
+            }
+            _ => {}
         }
     }
 
@@ -411,7 +476,10 @@ mod imp {
                         ctx.ctrl.snapshot()
                     });
                     if let Some(snap) = snap {
-                        show_context_menu(hwnd, &snap);
+                        let cmd_id = show_context_menu(hwnd, &snap);
+                        if cmd_id != 0 {
+                            handle_menu_command(hwnd, cmd_id);
+                        }
                     }
                 } else if ev == WM_LBUTTONDBLCLK {
                     let action = CTX.get().map(|lock| {
@@ -425,54 +493,6 @@ mod imp {
                             }
                             _ => open_in_notepad(&logger::path()),
                         }
-                    }
-                }
-                0
-            }
-            WM_COMMAND => {
-                let cmd_id = wparam & 0xFFFF;
-                let data = CTX.get().map(|lock| {
-                    let ctx = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    (
-                        Arc::clone(&ctx.ctrl),
-                        ctx.exe_dir.clone(),
-                        ctx.exe_path.clone(),
-                    )
-                });
-                if let Some((ctrl, exe_dir, exe_path)) = data {
-                    match cmd_id {
-                        ID_RECONNECT => {
-                            ctrl.send(Command::Reconnect);
-                        }
-                        ID_OPEN_CONFIG => {
-                            let cfg_path = Config::config_path(&exe_dir);
-                            if !cfg_path.exists() {
-                                let _ = Config::write_template(&exe_dir);
-                            }
-                            open_in_notepad(&cfg_path);
-                        }
-                        ID_OPEN_LOG => {
-                            let log_path = logger::path();
-                            if !log_path.exists() {
-                                logger::info("日志文件已创建");
-                            }
-                            open_in_notepad(&log_path);
-                        }
-                        ID_AUTOSTART => {
-                            let target = !is_autostart_enabled();
-                            match set_autostart(target, &exe_path) {
-                                Ok(()) => logger::info(format!(
-                                    "开机自启已{}",
-                                    if target { "开启" } else { "关闭" }
-                                )),
-                                Err(e) => logger::error(e),
-                            }
-                        }
-                        ID_EXIT => {
-                            ctrl.send(Command::Quit);
-                            unsafe { DestroyWindow(hwnd) };
-                        }
-                        _ => {}
                     }
                 }
                 0
