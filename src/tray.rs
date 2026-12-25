@@ -4,6 +4,7 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::ptr;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, OnceLock};
 
     use windows_sys::Win32::Foundation::{
@@ -54,7 +55,6 @@ mod imp {
         ctrl: Arc<Controller>,
         exe_dir: PathBuf,
         exe_path: PathBuf,
-        wm_taskbar_created: u32,
         icon_online: usize,
         icon_warn: usize,
         icon_error: usize,
@@ -62,6 +62,7 @@ mod imp {
     }
 
     static CTX: OnceLock<std::sync::Mutex<TrayCtx>> = OnceLock::new();
+    static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
     fn wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -310,23 +311,7 @@ mod imp {
         }
     }
 
-    fn open_with_default(path: &Path) {
-        let op = wide("open");
-        let target = wide(&path.display().to_string());
-        unsafe {
-            ShellExecuteW(
-                ptr::null_mut(),
-                op.as_ptr(),
-                target.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                1,
-            );
-        }
-    }
-
-    fn show_context_menu(hwnd: HWND, ctx: &TrayCtx) {
-        let snap = ctx.ctrl.snapshot();
+    fn show_context_menu(hwnd: HWND, snap: &crate::worker::UiSnapshot) {
         let hmenu: HMENU = unsafe { CreatePopupMenu() };
         if hmenu.is_null() {
             return;
@@ -400,13 +385,13 @@ mod imp {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if let Some(lock) = CTX.get() {
-            let wm_taskbar = lock.lock().unwrap_or_else(|e| e.into_inner()).wm_taskbar_created;
-            if msg == wm_taskbar && wm_taskbar != 0 {
+        let wm_taskbar = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+        if wm_taskbar != 0 && msg == wm_taskbar {
+            if let Some(lock) = CTX.get() {
                 let ctx = lock.lock().unwrap_or_else(|e| e.into_inner());
                 add_tray_icon(hwnd, &ctx);
-                return 0;
             }
+            return 0;
         }
 
         match msg {
@@ -420,36 +405,49 @@ mod imp {
             WM_TRAYICON => {
                 let ev = (lparam & 0xFFFF) as u32;
                 if ev == WM_RBUTTONUP {
-                    if let Some(lock) = CTX.get() {
+                    // 先取快照并立即释放锁，避免 TrackPopupMenu 模态循环重入 wnd_proc 导致死锁
+                    let snap = CTX.get().map(|lock| {
                         let ctx = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        show_context_menu(hwnd, &ctx);
+                        ctx.ctrl.snapshot()
+                    });
+                    if let Some(snap) = snap {
+                        show_context_menu(hwnd, &snap);
                     }
-                } else if ev == WM_LBUTTONDBLCLK
-                    && let Some(lock) = CTX.get()
-                {
-                    let ctx = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    match ctx.ctrl.snapshot().status {
-                        ConnStatus::ConfigMissing | ConnStatus::Error => {
-                            let cfg_path = Config::config_path(&ctx.exe_dir);
-                            open_in_notepad(&cfg_path);
+                } else if ev == WM_LBUTTONDBLCLK {
+                    let action = CTX.get().map(|lock| {
+                        let ctx = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        (ctx.ctrl.snapshot().status, ctx.exe_dir.clone())
+                    });
+                    if let Some((status, exe_dir)) = action {
+                        match status {
+                            ConnStatus::ConfigMissing | ConnStatus::Error => {
+                                open_in_notepad(&Config::config_path(&exe_dir));
+                            }
+                            _ => open_in_notepad(&logger::path()),
                         }
-                        _ => open_with_default(&logger::path()),
                     }
                 }
                 0
             }
             WM_COMMAND => {
                 let cmd_id = wparam & 0xFFFF;
-                if let Some(lock) = CTX.get() {
+                let data = CTX.get().map(|lock| {
                     let ctx = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        Arc::clone(&ctx.ctrl),
+                        ctx.exe_dir.clone(),
+                        ctx.exe_path.clone(),
+                    )
+                });
+                if let Some((ctrl, exe_dir, exe_path)) = data {
                     match cmd_id {
                         ID_RECONNECT => {
-                            ctx.ctrl.send(Command::Reconnect);
+                            ctrl.send(Command::Reconnect);
                         }
                         ID_OPEN_CONFIG => {
-                            let cfg_path = Config::config_path(&ctx.exe_dir);
+                            let cfg_path = Config::config_path(&exe_dir);
                             if !cfg_path.exists() {
-                                let _ = Config::write_template(&ctx.exe_dir);
+                                let _ = Config::write_template(&exe_dir);
                             }
                             open_in_notepad(&cfg_path);
                         }
@@ -458,11 +456,11 @@ mod imp {
                             if !log_path.exists() {
                                 logger::info("日志文件已创建");
                             }
-                            open_with_default(&log_path);
+                            open_in_notepad(&log_path);
                         }
                         ID_AUTOSTART => {
                             let target = !is_autostart_enabled();
-                            match set_autostart(target, &ctx.exe_path) {
+                            match set_autostart(target, &exe_path) {
                                 Ok(()) => logger::info(format!(
                                     "开机自启已{}",
                                     if target { "开启" } else { "关闭" }
@@ -471,7 +469,7 @@ mod imp {
                             }
                         }
                         ID_EXIT => {
-                            ctx.ctrl.send(Command::Quit);
+                            ctrl.send(Command::Quit);
                             unsafe { DestroyWindow(hwnd) };
                         }
                         _ => {}
@@ -522,6 +520,7 @@ mod imp {
 
         let wm_taskbar_created =
             unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+        WM_TASKBAR_CREATED.store(wm_taskbar_created, Ordering::Relaxed);
 
         let hwnd = unsafe {
             CreateWindowExW(
@@ -548,7 +547,6 @@ mod imp {
             ctrl: Arc::clone(&ctrl),
             exe_dir: exe_dir.clone(),
             exe_path,
-            wm_taskbar_created,
             icon_online: make_dot_icon(0x22, 0xC5, 0x5E) as usize,
             icon_warn: make_dot_icon(0xF5, 0x9E, 0x0B) as usize,
             icon_error: make_dot_icon(0xEF, 0x44, 0x44) as usize,
