@@ -2,6 +2,7 @@
 config.toml
 pulse.log
 pulse.log.old
+pulse.daemon
 .env
 .idea/
 .vscode/

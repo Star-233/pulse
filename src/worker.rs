@@ -79,7 +79,12 @@ impl Controller {
         on_change();
     }
 
-    fn wait_cmd(&self, dur: Duration) -> Option<Command> {
+    pub fn set_snapshot(&self, snap: UiSnapshot) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *s = snap;
+    }
+
+    pub fn wait_cmd(&self, dur: Duration) -> Option<Command> {
         let mut q = self.cmd_queue.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cmd) = q.pop_front() {
             return Some(cmd);
@@ -92,8 +97,12 @@ impl Controller {
     }
 }
 
-pub fn run(exe_dir: PathBuf, ctrl: Arc<Controller>, on_change: impl Fn()) {
-    logger::info("Pulse 后台工作线程已启动");
+pub fn run(exe_dir: PathBuf, ctrl: Arc<Controller>, headless: bool, on_change: impl Fn()) {
+    logger::info(if headless {
+        "Pulse 后台守护线程已启动"
+    } else {
+        "Pulse 后台工作线程已启动"
+    });
     let mut backoff_secs: u64 = 5;
     let mut first_missing_opened = false;
 
@@ -110,7 +119,9 @@ pub fn run(exe_dir: PathBuf, ctrl: Arc<Controller>, on_change: impl Fn()) {
                                 path.display()
                             ));
                             #[cfg(windows)]
-                            crate::tray::open_in_notepad(&path);
+                            if !headless {
+                                crate::tray::open_in_notepad(&path);
+                            }
                         }
                         Err(e) => logger::error(format!("创建配置模板失败：{}", e)),
                     }

@@ -1,3 +1,11 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayMode {
+    /// 单进程一体模式（直接双击使用）
+    Standalone,
+    /// 托盘监视器模式（附着到已在运行的 `--daemon` 后台守护进程）
+    Monitor,
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::OsStr;
@@ -6,9 +14,11 @@ mod imp {
     use std::ptr;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, OnceLock};
+    use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{
-        ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+        ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
+        POINT, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         BITMAPV5HEADER, BI_BITFIELDS, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
@@ -35,9 +45,11 @@ mod imp {
         WNDCLASSW,
     };
 
+    use super::TrayMode;
     use crate::config::Config;
+    use crate::ipc;
     use crate::logger;
-    use crate::worker::{Command, ConnStatus, Controller};
+    use crate::worker::{Command, ConnStatus, Controller, UiSnapshot};
 
     const WM_TRAYICON: u32 = WM_APP + 1;
     const WM_STATE_UPDATED: u32 = WM_APP + 2;
@@ -53,6 +65,7 @@ mod imp {
     const RUN_VALUE_NAME: &str = "Pulse";
 
     struct TrayCtx {
+        mode: TrayMode,
         ctrl: Arc<Controller>,
         exe_dir: PathBuf,
         exe_path: PathBuf,
@@ -83,7 +96,7 @@ mod imp {
         let header = BITMAPV5HEADER {
             bV5Size: std::mem::size_of::<BITMAPV5HEADER>() as u32,
             bV5Width: SIZE,
-            bV5Height: -SIZE, // top-down
+            bV5Height: -SIZE,
             bV5Planes: 1,
             bV5BitCount: 32,
             bV5Compression: BI_BITFIELDS,
@@ -109,7 +122,9 @@ mod imp {
             return ptr::null_mut();
         }
 
-        let pixels = unsafe { std::slice::from_raw_parts_mut(bits as *mut u32, (SIZE * SIZE) as usize) };
+        let pixels = unsafe {
+            std::slice::from_raw_parts_mut(bits as *mut u32, (SIZE * SIZE) as usize)
+        };
         let center = (SIZE as f32 - 1.0) / 2.0;
         let outer_r = 6.6f32;
         let inner_r = 5.4f32;
@@ -122,7 +137,6 @@ mod imp {
                 let (pr, pg, pb, pa) = if d <= inner_r {
                     (r, g, b, 255u8)
                 } else if d <= outer_r {
-                    // 白色细描边增强浅/深色任务栏辨识度
                     let t = ((outer_r - d) / (outer_r - inner_r)).clamp(0.0, 1.0);
                     (
                         (255.0 * (1.0 - t) + r as f32 * t) as u8,
@@ -136,12 +150,12 @@ mod imp {
                 } else {
                     (0, 0, 0, 0)
                 };
-                // Premultiplied BGRA
                 let af = pa as f32 / 255.0;
                 let rr = (pr as f32 * af) as u32;
                 let gg = (pg as f32 * af) as u32;
                 let bb = (pb as f32 * af) as u32;
-                pixels[(y * SIZE + x) as usize] = ((pa as u32) << 24) | (rr << 16) | (gg << 8) | bb;
+                pixels[(y * SIZE + x) as usize] =
+                    ((pa as u32) << 24) | (rr << 16) | (gg << 8) | bb;
             }
         }
 
@@ -191,18 +205,24 @@ mod imp {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
         nid.hIcon = icon_for(ctx, snap.status);
+        let prefix = match ctx.mode {
+            TrayMode::Monitor => "Pulse (后台守护)",
+            TrayMode::Standalone => "Pulse",
+        };
         let tip = if snap.ip.is_empty() {
-            format!("Pulse · {}\n{}", status_label(snap.status), snap.detail)
+            format!("{} · {}\n{}", prefix, status_label(snap.status), snap.detail)
         } else if snap.last_ok.is_empty() {
             format!(
-                "Pulse · {} ({})\n{}",
+                "{} · {} ({})\n{}",
+                prefix,
                 status_label(snap.status),
                 snap.ip,
                 snap.detail
             )
         } else {
             format!(
-                "Pulse · {} ({})\n最后心跳 {}",
+                "{} · {} ({})\n最后心跳 {}",
+                prefix,
                 status_label(snap.status),
                 snap.ip,
                 snap.last_ok
@@ -312,16 +332,25 @@ mod imp {
         }
     }
 
-    fn show_context_menu(hwnd: HWND, snap: &crate::worker::UiSnapshot) -> usize {
+    fn show_context_menu(hwnd: HWND, mode: TrayMode, snap: &UiSnapshot) -> usize {
         let hmenu: HMENU = unsafe { CreatePopupMenu() };
         if hmenu.is_null() {
             return 0;
         }
 
+        let mode_tag = match mode {
+            TrayMode::Monitor => " · 后台守护",
+            TrayMode::Standalone => "",
+        };
         let line1 = if snap.ip.is_empty() {
-            format!("状态：{}", status_label(snap.status))
+            format!("状态：{}{}", status_label(snap.status), mode_tag)
         } else {
-            format!("状态：{} ({})", status_label(snap.status), snap.ip)
+            format!(
+                "状态：{}{} ({})",
+                status_label(snap.status),
+                mode_tag,
+                snap.ip
+            )
         };
         let line2 = if snap.last_ok.is_empty() {
             snap.detail.clone()
@@ -336,7 +365,12 @@ mod imp {
                 MF_UNCHECKED
             };
 
-        let cmd = unsafe {
+        let exit_label = match mode {
+            TrayMode::Monitor => "关闭托盘（后台继续保活）",
+            TrayMode::Standalone => "退出",
+        };
+
+        unsafe {
             AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, wide(&line1).as_ptr());
             AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, wide(&line2).as_ptr());
             AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
@@ -358,15 +392,14 @@ mod imp {
                 hmenu,
                 autostart_flags,
                 ID_AUTOSTART,
-                wide("开机自启").as_ptr(),
+                wide("开机自启托盘").as_ptr(),
             );
             AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-            AppendMenuW(hmenu, MF_STRING, ID_EXIT, wide("退出").as_ptr());
+            AppendMenuW(hmenu, MF_STRING, ID_EXIT, wide(exit_label).as_ptr());
 
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             SetForegroundWindow(hwnd);
-            // 仅左键可选中菜单项、与指针留出间距并使用 TPM_RETURNCMD 同步返回，避免误触退出
             let chosen = TrackPopupMenu(
                 hmenu,
                 TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_LEFTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
@@ -379,20 +412,20 @@ mod imp {
             PostMessageW(hwnd, 0, 0, 0);
             DestroyMenu(hmenu);
             chosen
-        };
-        cmd
+        }
     }
 
     fn handle_menu_command(hwnd: HWND, cmd_id: usize) {
         let data = CTX.get().map(|lock| {
             let ctx = lock.lock().unwrap_or_else(|e| e.into_inner());
             (
+                ctx.mode,
                 Arc::clone(&ctx.ctrl),
                 ctx.exe_dir.clone(),
                 ctx.exe_path.clone(),
             )
         });
-        let Some((ctrl, exe_dir, exe_path)) = data else {
+        let Some((mode, ctrl, exe_dir, exe_path)) = data else {
             return;
         };
         match cmd_id {
@@ -417,29 +450,37 @@ mod imp {
                 let target = !is_autostart_enabled();
                 match set_autostart(target, &exe_path) {
                     Ok(()) => logger::info(format!(
-                        "开机自启已{}",
+                        "托盘开机自启已{}",
                         if target { "开启" } else { "关闭" }
                     )),
                     Err(e) => logger::error(e),
                 }
             }
-            ID_EXIT => {
-                let text = wide("确定要退出 Pulse 吗？\n\n退出后校园网心跳保活将停止（如配置了守护任务，可能会自动重新拉起）。");
-                let title = wide("确认退出 Pulse");
-                let res = unsafe {
-                    MessageBoxW(
-                        hwnd,
-                        text.as_ptr(),
-                        title.as_ptr(),
-                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                    )
-                };
-                if res == IDYES {
-                    logger::info("用户通过托盘菜单确认退出");
+            ID_EXIT => match mode {
+                TrayMode::Monitor => {
                     ctrl.send(Command::Quit);
                     unsafe { DestroyWindow(hwnd) };
                 }
-            }
+                TrayMode::Standalone => {
+                    let text = wide(
+                        "确定要退出 Pulse 吗？\n\n退出后校园网心跳保活将停止（如配置了守护任务，可能会自动重新拉起）。",
+                    );
+                    let title = wide("确认退出 Pulse");
+                    let res = unsafe {
+                        MessageBoxW(
+                            hwnd,
+                            text.as_ptr(),
+                            title.as_ptr(),
+                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                        )
+                    };
+                    if res == IDYES {
+                        logger::info("用户通过托盘菜单确认退出");
+                        ctrl.send(Command::Quit);
+                        unsafe { DestroyWindow(hwnd) };
+                    }
+                }
+            },
             _ => {}
         }
     }
@@ -470,13 +511,12 @@ mod imp {
             WM_TRAYICON => {
                 let ev = (lparam & 0xFFFF) as u32;
                 if ev == WM_RBUTTONUP {
-                    // 先取快照并立即释放锁，避免 TrackPopupMenu 模态循环重入 wnd_proc 导致死锁
-                    let snap = CTX.get().map(|lock| {
+                    let info = CTX.get().map(|lock| {
                         let ctx = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        ctx.ctrl.snapshot()
+                        (ctx.mode, ctx.ctrl.snapshot())
                     });
-                    if let Some(snap) = snap {
-                        let cmd_id = show_context_menu(hwnd, &snap);
+                    if let Some((mode, snap)) = info {
+                        let cmd_id = show_context_menu(hwnd, mode, &snap);
                         if cmd_id != 0 {
                             handle_menu_command(hwnd, cmd_id);
                         }
@@ -506,8 +546,18 @@ mod imp {
         }
     }
 
-    pub fn ensure_single_instance() -> bool {
-        let name = wide("Local\\PulseCampusAuthSingleton");
+    pub fn ensure_daemon_single_instance() -> bool {
+        let name = wide("Global\\PulseCampusAuthDaemon");
+        let handle = unsafe { CreateMutexW(ptr::null(), 1, name.as_ptr()) };
+        let err = unsafe { GetLastError() };
+        if handle.is_null() {
+            return err != ERROR_ACCESS_DENIED && err != ERROR_ALREADY_EXISTS;
+        }
+        err != ERROR_ALREADY_EXISTS
+    }
+
+    pub fn ensure_tray_single_instance() -> bool {
+        let name = wide("Local\\PulseCampusAuthTray");
         let handle = unsafe { CreateMutexW(ptr::null(), 1, name.as_ptr()) };
         if handle.is_null() {
             return true;
@@ -521,7 +571,41 @@ mod imp {
         true
     }
 
-    pub fn run(exe_dir: PathBuf, exe_path: PathBuf, ctrl: Arc<Controller>) {
+    fn run_monitor_loop(exe_dir: PathBuf, ctrl: Arc<Controller>, on_change: impl Fn()) {
+        let mut last_key = String::new();
+        loop {
+            let snap = match ipc::query_daemon_status(&exe_dir) {
+                Some(s) => s,
+                None => UiSnapshot {
+                    status: ConnStatus::Reconnecting,
+                    ip: String::new(),
+                    detail: "正在等待后台守护进程响应...".into(),
+                    last_ok: String::new(),
+                },
+            };
+
+            let key = format!("{:?}|{}|{}|{}", snap.status, snap.ip, snap.last_ok, snap.detail);
+            if key != last_key {
+                last_key = key;
+                ctrl.set_snapshot(snap);
+                on_change();
+            }
+
+            match ctrl.wait_cmd(Duration::from_secs(2)) {
+                Some(Command::Quit) => break,
+                Some(Command::Reconnect) => {
+                    if let Err(e) = ipc::send_daemon_reconnect(&exe_dir) {
+                        logger::warn(format!("向后台守护发送重连失败：{}", e));
+                    }
+                    // 立即快速刷新一次状态
+                    let _ = ctrl.wait_cmd(Duration::from_millis(500));
+                }
+                None => {}
+            }
+        }
+    }
+
+    pub fn run(mode: TrayMode, exe_dir: PathBuf, exe_path: PathBuf, ctrl: Arc<Controller>) {
         let hinstance: HINSTANCE = unsafe { GetModuleHandleW(ptr::null()) };
         let class_name = wide("PulseTrayWindowClass");
         let wc = WNDCLASSW {
@@ -564,6 +648,7 @@ mod imp {
         }
 
         let ctx = TrayCtx {
+            mode,
             ctrl: Arc::clone(&ctrl),
             exe_dir: exe_dir.clone(),
             exe_path,
@@ -577,12 +662,12 @@ mod imp {
 
         let hwnd_usize = hwnd as usize;
         let worker_ctrl = Arc::clone(&ctrl);
-        std::thread::spawn(move || {
-            crate::worker::run(exe_dir, worker_ctrl, move || {
-                unsafe {
-                    PostMessageW(hwnd_usize as HWND, WM_STATE_UPDATED, 0, 0);
-                }
-            });
+        let notify = move || unsafe {
+            PostMessageW(hwnd_usize as HWND, WM_STATE_UPDATED, 0, 0);
+        };
+        std::thread::spawn(move || match mode {
+            TrayMode::Standalone => crate::worker::run(exe_dir, worker_ctrl, false, notify),
+            TrayMode::Monitor => run_monitor_loop(exe_dir, worker_ctrl, notify),
         });
 
         let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -611,18 +696,26 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{ensure_single_instance, open_in_notepad, run};
+pub use imp::{
+    ensure_daemon_single_instance, ensure_tray_single_instance, open_in_notepad, run,
+};
 
 #[cfg(not(windows))]
-pub fn ensure_single_instance() -> bool {
+pub fn ensure_daemon_single_instance() -> bool {
+    true
+}
+
+#[cfg(not(windows))]
+pub fn ensure_tray_single_instance() -> bool {
     true
 }
 
 #[cfg(not(windows))]
 pub fn run(
+    _mode: TrayMode,
     exe_dir: std::path::PathBuf,
     _exe_path: std::path::PathBuf,
     ctrl: std::sync::Arc<crate::worker::Controller>,
 ) {
-    crate::worker::run(exe_dir, ctrl, || {});
+    crate::worker::run(exe_dir, ctrl, true, || {});
 }
